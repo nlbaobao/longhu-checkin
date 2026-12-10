@@ -331,15 +331,15 @@ def api_login_verify(
         raise HTTPException(400, f"这个账号已经添加过了：{existing['name']}")
 
     # 登录态和现有签到链路通用；查资料只是为了填默认名/成长值，失败不阻断入库。
-    profile: dict = {}
+    user_profile: dict = {}
     try:
-        profile = longhu.probe_token(token)
+        user_profile = longhu.probe_token(token)
     except longhu.LonghuError as exc:
         logger.warning("新登录账号资料查询失败（不影响入库）：%s", exc)
 
     final_name = (
         (name or "").strip()
-        or profile.get("phone")
+        or user_profile.get("phone")
         or f"龙湖账号 {len(db.list_accounts()) + 1}"
     )
     account_id = db.create_account({
@@ -350,10 +350,10 @@ def api_login_verify(
         "dx_token": fp,
         "bu_code": "C20400",
         "channel": "C2",
-        "growth_value": profile.get("growth_value", 0),
-        "level_name": profile.get("level_name", ""),
-        "balance": profile.get("balance", 0),
-        "nickname": profile.get("nickname", ""),
+        "growth_value": user_profile.get("growth_value", 0),
+        "level_name": user_profile.get("level_name", ""),
+        "balance": user_profile.get("balance", 0),
+        "nickname": user_profile.get("nickname", ""),
         "expire_at": longhu.expire_at(),
     })
     pkey = (profile or "").strip().lower()
@@ -361,7 +361,7 @@ def api_login_verify(
     db.add_log(account_id, final_name, "login", "ok",
                f"手机号验证码登录成功，设备指纹已同步（机型 {pname}，lmid "
                f"{result.get('lmid') or '-'}）")
-    return {"ok": True, "id": account_id, "name": final_name, "profile": profile}
+    return {"ok": True, "id": account_id, "name": final_name, "profile": user_profile}
 
 
 @app.post("/api/accounts/{account_id}/dx")
@@ -389,6 +389,110 @@ def api_set_dx(account_id: int, dx_token: str = Form("")):
     db.add_log(account_id, account["name"], "dx",
                "ok" if value else "fail", "已保存设备指纹" if value else "已清除设备指纹")
     return {"ok": True, "has_dx": bool(value)}
+
+
+@app.post("/api/accounts/{account_id}/credentials")
+def api_update_credentials(
+    account_id: int,
+    token: str = Form(...),
+    dx_token: str = Form(""),
+    sync_today_slots: bool = Form(True),
+):
+    """更新已有账号的登录 token 与（可选）顶象设备指纹，保留历史日志与排期配置。"""
+    account = db.get_account(account_id)
+    if not account:
+        raise HTTPException(404, "账号不存在")
+
+    try:
+        parsed = parser.parse_token(token)
+    except parser.ParseError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    clean_token = parsed["token"]
+
+    dx_value = dx_token.strip()
+    if dx_value:
+        if len(dx_value) < 20 or " " in dx_value:
+            raise HTTPException(400, "指纹格式不对，应形如 6ae93a6cUDMfhHgK6eYXWjqtu1qMG9bAJdij8Er1")
+        others = db.accounts_with_dx(dx_value, exclude_id=account_id)
+        if others:
+            names = "、".join(a["name"] for a in others)
+            raise HTTPException(
+                400,
+                f"这个指纹已被「{names}」占用。同一指纹用于多个账号会触发风控，"
+                "请换一份未被占用的独立指纹。",
+            )
+
+    candidate = dict(
+        account,
+        token=clean_token,
+        user_agent=account.get("user_agent") or longhu.DEFAULT_UA,
+        bu_code=account.get("bu_code") or "C20400",
+        channel=account.get("channel") or "C2",
+    )
+    user_profile = None
+    verify_error = ""
+    try:
+        user_profile = longhu.probe_token(
+            candidate["token"], candidate["user_agent"],
+            candidate["bu_code"], candidate["channel"],
+        )
+    except longhu.LonghuError as exc:
+        verify_error = str(exc)
+        ok, new_token = longhu.refresh_token(candidate)
+        if ok:
+            candidate["token"] = new_token
+            try:
+                user_profile = longhu.probe_token(
+                    candidate["token"], candidate["user_agent"],
+                    candidate["bu_code"], candidate["channel"],
+                )
+                verify_error = ""
+            except longhu.LonghuError as exc2:
+                verify_error = str(exc2)
+
+    if user_profile is None:
+        raise HTTPException(400, f"凭据校验失败：{verify_error or '未知原因'}，请确认账号在 App 中处于登录状态")
+
+    final_dx = dx_value if dx_value else account.get("dx_token")
+    db.update_account(
+        account_id,
+        token=candidate["token"],
+        dx_token=final_dx,
+        user_agent=candidate["user_agent"],
+        growth_value=user_profile.get("growth_value", 0),
+        level_name=user_profile.get("level_name", ""),
+        balance=user_profile.get("balance", 0),
+        nickname=user_profile.get("nickname", ""),
+        expire_at=longhu.expire_at(),
+        last_status="",
+        last_message="凭据已同步更新",
+    )
+
+    signed_today: dict[str, bool | None] = {}
+    if sync_today_slots:
+        updated = db.get_account(account_id)
+        today = scheduler._today_text()
+        for item in longhu.ACTIVITIES:
+            state = longhu.sign_state(updated, item["activity_no"])
+            signed_today[item["key"]] = state
+            if state is True:
+                db.save_slot(
+                    account_id, item["key"],
+                    last_date=today, plan_date="", plan_at="",
+                    retry_at="", retry_count=0,
+                )
+        scheduler.reschedule()
+
+    note = "已同步更新登录 token 与设备指纹" if dx_value else "已同步更新登录 token"
+    db.add_log(account_id, account["name"], "credentials", "ok", note)
+    return {
+        "ok": True,
+        "id": account_id,
+        "name": account["name"],
+        "has_dx": bool(final_dx),
+        "signed_today": signed_today,
+        "profile": user_profile,
+    }
 
 
 @app.delete("/api/accounts/{account_id}")

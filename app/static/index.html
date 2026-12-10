@@ -400,7 +400,7 @@ function renderLogs(logs) {
     const scls = l.status === "ok" ? "s-ok"
       : (l.status === "fail" || l.status === "risk") ? "s-fail"
       : l.status === "already" ? "s-already" : l.status === "todo" ? "s-todo" : "";
-    const names = { refresh: "续期", checkin: "签到", checkin_app: "APP签到", query: "查询", bind: "绑定", login: "登录", run: "执行", dx: "指纹" };
+    const names = { refresh: "续期", checkin: "签到", checkin_app: "APP签到", query: "查询", bind: "绑定", login: "登录", run: "执行", dx: "指纹", credentials: "凭据", schedule: "排期" };
     return `<div class="log-row">
       <div class="t">${(l.ts || "").replace("T", " ").slice(5, 16)}</div>
       <div class="n">${escapeHtml(l.account_name || "")}</div>
