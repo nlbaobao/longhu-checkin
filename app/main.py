@@ -637,6 +637,9 @@ def api_save_settings(
         values["app_checkin_mode"] = mode
 
     db.save_settings(values)
+    for acc in db.list_accounts():
+        for entry in db.SLOT_ENTRIES:
+            db.clear_slot_plan(acc["id"], entry)
     scheduler.reschedule()
     return {
         "ok": True,

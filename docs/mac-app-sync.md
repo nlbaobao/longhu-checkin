@@ -78,9 +78,9 @@ DATA_DIR=./data TZ=Asia/Shanghai LONGHU_CAPTCHA=off \
 - **APP 专享签到**：保持 `auto`（双入口叠加成长值）
 - **告警推送（强烈建议）**：填入 Bark / 企业微信 / 钉钉机器人地址，偶发失效或风控时第一时间知晓
 
-### 5. 配置 macOS `launchd` 后台常驻（开机自启 + 唤醒补签）
+### 5. 配置 macOS `launchd` 后台常驻（开机自启 + 唤醒错峰补签）
 
-相比手工在终端里挂着 `uvicorn`，用 `launchd` 可以让服务开机自启、异常自动拉起，并且即使窗口时段 Mac 处于睡眠，当天唤醒后调度器也会在 1–5 分钟内自动补签。
+相比手工在终端里挂着 `uvicorn`，用 `launchd` 可以让服务开机自启、异常自动拉起，并且即使窗口时段 Mac 处于睡眠，当天唤醒后调度器也会在 1–5 分钟内自动补签。调度层内置了**三层防并发与唤醒错峰保护**（全进程单飞互斥锁 + 同账号 5 分钟 / 全局 60 秒冷却延后 + 排期去重错峰），避免休眠唤醒瞬间同时并发请求小程序与 APP 两个入口而触发风控。
 
 创建 `~/Library/LaunchAgents/com.longhu.checkin.plist`（将 `/path/to/longhu-checkin` 替换为你的实际仓库路径）：
 
