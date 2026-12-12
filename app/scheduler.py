@@ -14,7 +14,10 @@
 """
 
 import logging
+import math
 import random
+import threading
+import time
 from datetime import datetime, timedelta
 
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -39,6 +42,23 @@ RETRY_MINUTES = 10
 NO_RETRY_STATUS = {"already", "conflict", "risk", "todo", "skipped"}
 
 ENTRY_LABEL = {"mini": "小程序", "app": "APP"}
+
+# 防并发与休眠唤醒保护：
+# 1) 同账号两个入口（小程序 / APP）实际执行至少间隔 5 分钟；
+# 2) 不同账号之间至少间隔 60 秒，避免同 IP 并发；
+# 3) 同一时刻全进程只允许执行一个签到任务（单飞互斥）；
+# 4) 休眠唤醒后不集中补发过期超过 2 分钟的旧触发器，交由巡场错峰重排。
+MIN_ENTRY_GAP_SECONDS = 300
+MIN_GLOBAL_GAP_SECONDS = 60
+SLOT_MISFIRE_GRACE_SECONDS = 120
+PLANNER_MISFIRE_GRACE_SECONDS = 300
+DEFER_JITTER_MIN = 20
+DEFER_JITTER_MAX = 75
+
+_state_lock = threading.Lock()
+_running_slot: tuple[int, str] | None = None
+_last_account_finish: dict[int, float] = {}
+_last_global_finish: float | None = None
 
 scheduler = BackgroundScheduler(timezone="Asia/Shanghai")
 
@@ -132,10 +152,11 @@ def _job_id(account_id: int, entry: str) -> str:
 def _plan_slot(account: dict, entry: str, slot: dict, settings: dict) -> datetime:
     """算出这个（账号 × 入口）下一次该跑的时刻，并落库。
 
-    优先级：当天待执行的重试 > 当天已定的计划 > 今天窗口内随机 > 明天窗口内随机。
+    优先级：当天待执行的重试 > 当天未过期的既定计划 > 明日既定计划 > 窗口内随机 / 唤醒补跑。
     """
     now = _now()
     today = _today_text()
+    tomorrow = (now + timedelta(days=1)).strftime("%Y-%m-%d")
 
     retry_at = _parse_iso(slot.get("retry_at"))
     if retry_at and retry_at.date() == now.date() and retry_at > now:
@@ -144,8 +165,13 @@ def _plan_slot(account: dict, entry: str, slot: dict, settings: dict) -> datetim
 
     planned = _parse_iso(slot.get("plan_at"))
     done_today = slot.get("last_date") == today
+    # 仅复用尚未过期的既定计划；休眠唤醒后早于当前时间 30 秒以上的旧计划作废并重排
     if (not done_today and planned and slot.get("plan_date") == today
-            and planned.date() == now.date()):
+            and planned.date() == now.date()
+            and planned > now - timedelta(seconds=30)):
+        return planned
+    if (done_today and planned and slot.get("plan_date") == tomorrow
+            and planned > now):
         return planned
 
     hour, minute, jitter = _config(settings, account, entry)
@@ -160,7 +186,7 @@ def _plan_slot(account: dict, entry: str, slot: dict, settings: dict) -> datetim
         base = start
     elif now >= end:
         # 窗口已经过了但今天还没跑（比如刚部署、或机器睡醒了）：
-        # 一分钟后就补一次，别把今天整天丢掉
+        # 一分钟后就补一次，别把今天整天丢掉（后续 _deconflict_when 会自动错峰）
         when = now + timedelta(seconds=60)
         db.save_slot(account["id"], entry, plan_date=today, plan_at=when.isoformat())
         return when
@@ -176,6 +202,128 @@ def _plan_slot(account: dict, entry: str, slot: dict, settings: dict) -> datetim
     return when
 
 
+def _deconflict_when(account_id: int, when: datetime,
+                     scheduled: list[tuple[int, datetime]]) -> datetime:
+    """排期去重错峰：确保同账号两入口至少间隔 5 分钟，不同账号至少间隔 60 秒。"""
+    adjusted = when
+    while True:
+        bumped = False
+        for other_acc, other_when in scheduled:
+            gap = MIN_ENTRY_GAP_SECONDS if other_acc == account_id else MIN_GLOBAL_GAP_SECONDS
+            if abs((adjusted - other_when).total_seconds()) < gap:
+                anchor = max(adjusted, other_when)
+                adjusted = anchor + timedelta(
+                    seconds=gap + random.randint(15, 75)
+                )
+                bumped = True
+                break
+        if not bumped:
+            return adjusted
+
+
+def _recent_db_wait_seconds(account_id: int, now: datetime) -> int:
+    """结合 SQLite 最近签到日志校验冷却时间，确保重启进程后仍满足最小间隔。"""
+    wait = 0
+    try:
+        recent = db.list_logs(None, limit=15)
+    except Exception:
+        return 0
+    for row in recent:
+        if row.get("action") not in ("checkin", "checkin_app"):
+            continue
+        ts = _parse_iso(row.get("ts"))
+        if ts is None:
+            continue
+        elapsed = (now - ts).total_seconds()
+        if elapsed < 0:
+            continue
+        gap = MIN_ENTRY_GAP_SECONDS if row.get("account_id") == account_id else MIN_GLOBAL_GAP_SECONDS
+        if elapsed < gap:
+            wait = max(wait, int(math.ceil(gap - elapsed)))
+    return wait
+
+
+def _claim_execution_slot(account_id: int, entry: str) -> tuple[bool, int, str]:
+    """执行期硬闸门：全进程单飞互斥 + 同账号 5 分钟 / 全局 60 秒冷却。"""
+    global _running_slot
+    with _state_lock:
+        if _running_slot is not None:
+            active_acc, active_entry = _running_slot
+            gap = MIN_ENTRY_GAP_SECONDS if active_acc == account_id else MIN_GLOBAL_GAP_SECONDS
+            return False, gap, f"任务 {active_acc}:{active_entry} 正在执行"
+
+        now_mono = time.monotonic()
+        need = 0
+        reason = ""
+
+        last_acc = _last_account_finish.get(account_id)
+        if last_acc is not None:
+            rem = MIN_ENTRY_GAP_SECONDS - (now_mono - last_acc)
+            if rem > need:
+                need = int(math.ceil(rem))
+                reason = f"同账号冷却中（最小间隔 {MIN_ENTRY_GAP_SECONDS} 秒）"
+
+        if _last_global_finish is not None:
+            rem = MIN_GLOBAL_GAP_SECONDS - (now_mono - _last_global_finish)
+            if rem > need:
+                need = int(math.ceil(rem))
+                reason = f"全局防并发冷却中（最小间隔 {MIN_GLOBAL_GAP_SECONDS} 秒）"
+
+        db_wait = _recent_db_wait_seconds(account_id, _now())
+        if db_wait > need:
+            need = db_wait
+            reason = f"距最近签到记录不足冷却间隔（还需 {db_wait} 秒）"
+
+        if need > 0:
+            return False, need, reason
+
+        _running_slot = (account_id, entry)
+        return True, 0, ""
+
+
+def _release_execution_slot(account_id: int, ran_checkin: bool):
+    """释放单飞锁，并在实际发起过签到流程后更新冷却时间戳。"""
+    global _running_slot, _last_global_finish
+    with _state_lock:
+        _running_slot = None
+        if ran_checkin:
+            now_mono = time.monotonic()
+            _last_account_finish[account_id] = now_mono
+            _last_global_finish = now_mono
+
+
+def _defer_slot(account_id: int, account_name: str, entry: str,
+                wait_seconds: int, reason: str) -> datetime:
+    """将撞车或冷却中的任务自动延后，绝不并发发出请求。"""
+    delay = max(1, int(wait_seconds)) + random.randint(DEFER_JITTER_MIN, DEFER_JITTER_MAX)
+    when = _now() + timedelta(seconds=delay)
+    db.save_slot(
+        account_id,
+        entry,
+        plan_date=when.strftime("%Y-%m-%d"),
+        plan_at=when.isoformat(),
+    )
+    if scheduler.running:
+        scheduler.add_job(
+            _slot_job,
+            DateTrigger(run_date=when),
+            args=[account_id, entry],
+            id=_job_id(account_id, entry),
+            replace_existing=True,
+            misfire_grace_time=SLOT_MISFIRE_GRACE_SECONDS,
+            coalesce=True,
+        )
+    logger.warning(
+        "[%s] %s入口防并发延后 %d 秒 → %s（%s）",
+        account_name,
+        ENTRY_LABEL.get(entry, entry),
+        delay,
+        when.strftime("%Y-%m-%d %H:%M:%S"),
+        reason,
+    )
+    return when
+
+
 def _slot_job(account_id: int, entry: str):
     """跑一个账号的一个入口。"""
     account = db.get_account(account_id)
@@ -184,6 +332,11 @@ def _slot_job(account_id: int, entry: str):
     slot = db.get_slot(account_id, entry)
     today = _today_text()
     if slot.get("last_date") == today:
+        return
+
+    claimed, wait_seconds, reason = _claim_execution_slot(account_id, entry)
+    if not claimed:
+        _defer_slot(account_id, account["name"], entry, wait_seconds, reason)
         return
 
     label = ENTRY_LABEL.get(entry, entry)
@@ -199,6 +352,8 @@ def _slot_job(account_id: int, entry: str):
     except Exception:
         logger.exception("[%s] %s入口执行失败", account["name"], label)
         status = "fail"
+    finally:
+        _release_execution_slot(account_id, ran_checkin=True)
 
     retries = int(slot.get("retry_count") or 0)
     if status == "ok" or status in NO_RETRY_STATUS:
@@ -237,8 +392,19 @@ def _planner():
             if job.id.startswith(JOB_PREFIX) and job.id not in wanted:
                 job.remove()
 
+        scheduled: list[tuple[int, datetime]] = []
         for job_id, (account, entry) in wanted.items():
-            when = _plan_slot(account, entry, db.get_slot(account["id"], entry), settings)
+            raw_when = _plan_slot(account, entry, db.get_slot(account["id"], entry), settings)
+            when = _deconflict_when(account["id"], raw_when, scheduled)
+            if when != raw_when:
+                db.save_slot(
+                    account["id"],
+                    entry,
+                    plan_date=when.strftime("%Y-%m-%d"),
+                    plan_at=when.isoformat(),
+                )
+            scheduled.append((account["id"], when))
+
             job = scheduler.get_job(job_id)
             if job and job.next_run_time and abs((job.next_run_time - when).total_seconds()) < 1:
                 continue
@@ -248,7 +414,7 @@ def _planner():
                 args=[account["id"], entry],
                 id=job_id,
                 replace_existing=True,
-                misfire_grace_time=1800,
+                misfire_grace_time=SLOT_MISFIRE_GRACE_SECONDS,
                 coalesce=True,
             )
             logger.info("排期 %s %s入口 → %s",
@@ -265,6 +431,7 @@ def reschedule():
         CronTrigger(minute="*/5"),
         id=PLANNER_ID,
         replace_existing=True,
+        misfire_grace_time=PLANNER_MISFIRE_GRACE_SECONDS,
         coalesce=True,
         max_instances=1,
     )

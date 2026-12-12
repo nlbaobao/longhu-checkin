@@ -151,6 +151,8 @@ DATA_DIR=./data uvicorn app.main:app --host 0.0.0.0 --port 8000
 
 需要 Python 3.10+（用到了 `dict | None` 语法）。
 
+> Apple Silicon Mac 用户如果遇到 `8040012` 滑块或会话互踢，推荐参考 [Apple Silicon Mac 复用官方 App 凭据 + launchd 常驻部署指南](docs/mac-app-sync.md)，直接复用 Mac 官方龙湖 App 的 `token + dx_token`。
+
 ## 使用说明
 
 ### 看板
@@ -241,6 +243,7 @@ https://oapi.dingtalk.com/robot/send?access_token=xxxxxxxx
 | `POST` | `/api/login/prepare` | `form: mobile[, profile]`，按所选机型签发独立设备指纹，返回 `fingerprint` / `profile` / `profile_name`；`profile` 留空或 `auto` 为自动分配 |
 | `POST` | `/api/login/send-code` | `form: mobile / fingerprint / risk_token`，发送短信验证码；缺滑块时返回 400 且 `need_captcha: true` |
 | `POST` | `/api/login/verify` | `form: mobile / code / fingerprint / name[, profile]`，换 token 校验后直接入库 |
+| `POST` | `/api/accounts/{id}/credentials` | 同步更新已有账号的 `token`（及可选 `dx_token`），校验有效后刷新资料并可按日历同步当日排期 |
 | `DELETE` | `/api/accounts/{id}` | 删除账号及其日志、排期 |
 | `POST` | `/api/accounts/{id}/run` | 立即执行一轮（续期 + 两个入口 + 刷新），不受排期限制 |
 | `POST` | `/api/accounts/{id}/schedule` | 自定义该账号时间，`form` 字段 `mini_time` / `app_time`，留空=跟随全局 |
@@ -378,9 +381,9 @@ APP 入口怎么处理由「设置 → APP 专享签到」决定（库里存 `ap
 
 所以指纹不是「有一个就行」，必须是一份被上游认可的顶象指纹。**新版默认路径**：网页「添加账号」用手机号验证码登录，服务端按所选机型预设自动签发一份独立指纹并写进 `dx_token`，无需任何设备在场。
 
-**旧版/迁移路径**（仅当账号是早期用 token 导入、没有 `dx_token` 时才需要）：
+**旧版/迁移路径**（仅当账号是早期用 token 导入、没有 `dx_token` 时才需要；若 Apple Silicon Mac 用户遇到 `8040012` 或会话互踢，也推荐用此方式复用官方 App 凭据，详见 [Mac App 凭据复用指南](docs/mac-app-sync.md)）：
 
-- Mac（Apple 芯片）装了龙湖 App：`python tools/read_mac_app.py` 读出 token、lmId 和设备指纹；
+- Mac（Apple 芯片）装了龙湖 App：`python tools/read_mac_app.py` 读出 token、lmId 和设备指纹，或直接用 `python tools/read_mac_app.py --sync-url http://127.0.0.1:8000 [--account-id ID]` 一键同步到看板；
 - 手机端：从 App 的 H5 localStorage 里取 `_dx_app_<appId>` 这一项（iOS 需能读到 App 沙盒数据）；
 - 拿到后在看板卡片点「换指纹」粘进去（接口 `POST /api/accounts/{id}/dx`）。
 
@@ -636,6 +639,7 @@ longhu-app/
 │       ├── index.html   单文件看板（原生 JS，无构建步骤）
 │       └── slider.js    浏览器端顶象滑块，服务端零浏览器依赖
 ├── docs/
+│   ├── mac-app-sync.md            Apple Silicon Mac 复用官方 App 凭据 + launchd 常驻指南
 │   ├── screenshot.png             看板预览（演示数据）
 │   └── screenshot-add-account.png 手机号登录弹窗
 ├── Dockerfile
